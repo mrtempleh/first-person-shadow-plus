@@ -1,0 +1,11 @@
+render_pipeline.module.ray_tracing.attribute.player_shadow_block_lights=First-Person Player Shadows — Placed Lights
+render_pipeline.module.ray_tracing.attribute.player_shadow_held_item=First-Person Player Shadows — Held-Item Light
+render_pipeline.module.ray_tracing.attribute.held_light_third_person_position=Held Light — Use Third-Person Position
+render_pipeline.module.ray_tracing.attribute.player_shadow_global=First-Person Player Shadows — Global Illumination
+render_pipeline.module.ray_tracing.attribute.shadow_softness_plus=Sun and Moon Shadow Softness
+shadow_plus.group.shadows=Player Shadows and Softness
+shadow_plus.desc.player_block_lights=Include the first-person player model in shadow rays from placed block lights, such as torches and lanterns.
+shadow_plus.desc.player_held_item=Include the first-person player model in shadow rays from the light source held by the player.
+shadow_plus.desc.held_light_third_person_position=In first person, move held-light sources to an approximate position beside the player's body, like the third-person hand position. Affects both hands; off keeps the normal first-person position.
+shadow_plus.desc.player_global=Include the first-person player model in global illumination, including bounced sunlight and radiance-cache rays.
+shadow_plus.desc.softness=0 gives hard sun and moon shadows; 1 uses Radiante PT's normal softness. The default is 0.25.
