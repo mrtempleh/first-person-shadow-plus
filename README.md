@@ -20,7 +20,7 @@ The held-light position option is off by default. When off, Radiante's normal fi
 ## Install
 
 1. Download the repository ZIP from **Code → Download ZIP**.
-2. Extract it and place the extracted `first-person-shadow-plus` folder in `radiante/shaderpacks/`.
+2. Extract it and place the extracted repository folder (the folder containing `configs.json`) in `radiante/shaderpacks/`.
 3. In Minecraft, open Radiante settings with **F6**, go to **Shader Packs**, and select **First Person Shadow Plus**.
 4. Open this pack's settings to configure its options.
 
