@@ -31,7 +31,7 @@
     {
       "name": "render_pipeline.module.ray_tracing.attribute.player_shadow_held_item",
       "type": "bool",
-      "default_value": "render_pipeline.true",
+      "default_value": "render_pipeline.false",
       "runtime": true,
       "define": "PLAYER_SHADOW_HELD_ITEM",
       "group": "shadow_plus.group.shadows",
