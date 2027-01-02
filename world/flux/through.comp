@@ -1,0 +1,195 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Modified from Radiante v1.6.0+26.4.1 (GPL-3.0) to add refraction through glass to Flux.
+// Original source: Gabrieli2806/Radiante, native/src/shader/world/ray_tracing/internal/radiante-pt/world/flux/through.comp.
+
+// A face the view may go on through: a cloud, water, glass, smoke. What it leaves of the view, what it shows itself, and
+// the ray on from it, which trace.comp follows. The two take turns; whatever is still in the way after that is the surface
+// seen (surface.comp).
+#define FLUX_BOUNCE 0u
+#define FLUX_SEES_WATER 1
+// No rain wets water, glass or smoke: what a pack asks for here (vptGroundWetness).
+#define VPT_GROUND_OPEN_KNOWN 0.0
+#include "world/flux/flux_pass.glsl"
+#include "world/flux/flux_surface.glsl"
+#include "world/flux/flux_light.glsl"
+#include "world/flux/flux_change.glsl"
+#include "world/flux/flux_faces.glsl"
+#include "world/flux/flux_view.glsl"
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = fluxSize();
+    if (any(greaterThanEqual(pixel, size))) { return; }
+    uvec4 record = imageLoad(fluxStateImage, ivec3(pixel, FLUX_HIT));
+    if ((record.z & FLUX_THROUGH) == 0u) { return; }
+
+    fluxLoadFrame();
+    FluxView view = fluxLoadView(pixel);
+    vec3 origin, direction;
+    fluxViewRay(pixel, vec2(size), view.flags, origin, direction);
+    FluxHit hit = fluxHitOf(record);
+    float width = (view.travelled + hit.t) * fluxConeSpread(vec2(size));
+    FluxSurface s = fluxPlaceSurface(hit, direction, width);
+
+    bool boat = s.group == FLUX_GROUP_WATER_MASK;
+    bool beam = s.group == FLUX_GROUP_TRANSPARENT_ONLY;
+    bool cloud = s.group == FLUX_GROUP_CLOUDS;
+    // A pack may lay something on the water that is not seen through: foam (hooks/water_surface.glsl).
+    bool water = radianteIsWater(s.flags) && s.mat.transmission > 0.0;
+    bool glass = (radianteIsGlass(s.flags) || radianteIsBlend(s.flags)) && s.alpha < 0.999;
+#ifndef GLASS_REFRACTION_FLUX
+#define GLASS_REFRACTION_FLUX 1
+#endif
+    bool glassRefraction = int(GLASS_REFRACTION_FLUX) != 0;
+    bool veil = !radianteIsWater(s.flags) &&
+                (radianteIsSplash(s.flags) || (s.mode != ALPHA_MODE_OPAQUE && s.mode != ALPHA_MODE_CUTOUT &&
+                                               (s.alpha < VEIL_SOLID || s.mode == ALPHA_MODE_ADDITIVE)));
+    if (!boat && !beam && !cloud && !water && !glass && !veil) {
+        record.z &= ~FLUX_THROUGH;
+        imageStore(fluxStateImage, ivec3(pixel, FLUX_HIT), record);
+        if (radianteIsWater(s.flags)) {
+            // What a pack made of it: the view ends here, and surface.comp has nothing to add.
+            view.travelled += hit.t;
+            view.flags |= FLUX_SEEN;
+            fluxStoreSurface(pixel, s);
+            fluxStoreView(pixel, view);
+        }
+        return;
+    }
+
+    bool inWater = (view.flags & FLUX_IN_WATER) != 0u;
+    vec3 shown = imageLoad(fluxLightImage, ivec3(pixel, FLUX_SHOWN)).rgb;
+    if (inWater) { fluxWaterStretch(view, origin, direction, fluxWaterCounts(hit.t), shown); }
+    view.travelled += hit.t;
+    // A portal is a sheet of coloured glass rather than smoke, as clear as Portal Transparency says.
+    bool sheet = veil && s.mode == ALPHA_MODE_TRANSPARENT && s.mat.metallic > 0.0;
+    if (sheet) { s.alpha = 1.0 - clamp(VPT_PORTAL_TRANSPARENCY, 0.0, 1.0) * (1.0 - s.alpha); }
+    if ((water || sheet) && view.first <= 0.0) { view.first = view.travelled; }
+    if (glass && view.first == 0.0) { view.first = -view.travelled; }
+
+    uint passes = (view.flags >> FLUX_PASSES_SHIFT) + 1u;
+    view.flags = (view.flags & ((1u << FLUX_PASSES_SHIFT) - 1u)) | (passes << FLUX_PASSES_SHIFT);
+    float share = 0.0;
+    vec3 colour = vec3(0.0);
+    vec3 normal = s.face;
+    float eta = 1.0 / 1.5;
+    bool reflects = false;
+    bool straight = false;
+    bool pastGlass = (view.flags & FLUX_PAST_GLASS) != 0u;
+    vec3 layer = vec3(0.0);
+    // Once: it is a good part of what this shader is.
+    vec3 lit = fluxVeilLight(s);
+    if (boat) {
+        view.flags |= FLUX_IN_BOAT;
+    } else if (beam) {
+        // Light itself, laid over what is behind it.
+        shown += view.through * clamp(s.stored, vec3(0.0), vec3(1.0)) * s.emissionTint * (s.alpha * abs(s.vertexGlow));
+        view.flags |= FLUX_CHANGES;
+    } else if (cloud) {
+        share = !s.behind ? 0.6 : passes == 1u ? 0.85 * (1.0 - exp(-hit.t * 0.18)) : 0.0;
+        colour = fluxCloud(s, direction);
+        if (!s.behind) { view.flags |= FLUX_CROSSED_CLOUD; }
+    } else if (water) {
+        // Water's sides are thin sheets that bend nothing, and from below its surface is
+        // let through everywhere; only a view that comes in through the top takes that block's own colour of water.
+        bool side = abs(s.face.y) < 0.5;
+        straight = side || direction.y > 0.0;
+        if (!side) { normal = s.normal; }
+        eta = 1.0 / 1.33;
+        reflects = !inWater;
+        if (!inWater) {
+            // The water glows with the sky over it, only where that is in sight straight up. By Minecraft's sky light as it stands, which goes some way in under a roof, a pool in the mouth
+            // of a cave was a sheet of turquoise, a shade of it a block, with nothing seen through it. Down the side of a
+            // waterfall that light fades by the water's own depth, which says nothing of a roof.
+            float open = side ? s.light.y : smoothstep(0.86, 1.0, s.light.y);
+            view.water = packUnorm4x8(vec4(side ? vec3(0.0) : clamp(s.mat.albedo, vec3(0.0), vec3(1.0)), open));
+            // The water's texture shows faintly where the view goes in, and takes nothing away from what is behind it.
+            // In refraction mode, retain water's surface tint behind glass instead of leaving it black.
+            if (!pastGlass || glassRefraction) {
+                // Lit by the sky and lamps, not by what walls send back: that laid a pale veil over the pool of a cave.
+                if (!side) { lit *= max(open, smoothstep(0.0, 0.5, s.light.x)); }
+                vec3 texel = s.tint;
+                layer = texel * lit * (clamp(s.alpha * 2.0 - 1.0, 0.0, 1.0) * clamp(VPT_WATER_TEXTURE_LAYER, 0.0, 1.0));
+                // Falling water is told by the bright streaks of its texture, as the PC shows them.
+                if (side) { layer += lit * (0.12 * smoothstep(0.45, 0.85, luminance709(texel))); }
+            }
+        }
+    } else if (glass) {
+        // Lit where the view first comes to glass; what is behind that only colours it.
+        reflects = !s.behind;
+        share = reflects && !pastGlass ? clamp(s.alpha * 2.0 - 1.0, 0.0, 1.0) : 0.0;
+        colour = s.tint * lit;
+        if (radianteIsGlass(s.flags) && glassRefraction) {
+            float glassIor = s.mat.ior > 1.0 ? s.mat.ior : 1.5;
+            eta = s.behind ? glassIor : 1.0 / glassIor;
+        }
+        view.flags |= FLUX_PAST_GLASS;
+    } else {
+        share = s.alpha;
+        if (radianteIsThin(s.flags) || radianteIsRain(s.flags) || radianteIsSnowfall(s.flags) || radianteIsSplash(s.flags)) {
+            view.flags |= FLUX_CHANGES;
+        }
+        colour = s.vertexGlow < VPT_OWN_COLOURS_MARK ? s.tint * vptOwnColours() :
+                                                       s.tint * lit + fluxGlow(s, true);
+        if (radianteIsSplash(s.flags)) {
+            // A drop of water: clear, with the light around it on it, not the dark blue of its picture.
+            colour = lit;
+            share *= 0.5;
+        }
+    }
+    shown += view.through * colour * share;
+    if (!glass && s.mode != ALPHA_MODE_ADDITIVE) { view.through *= 1.0 - share; }
+    if (reflects) {
+        float fresnel = clamp(vptInterfaceFresnel(abs(dot(direction, normal)), eta), 0.0, 1.0);
+        bool replaceGlassMirror = false;
+        if (water && glassRefraction && pastGlass && (view.flags & FLUX_MIRRORS) != 0u) {
+            replaceGlassMirror = imageLoad(fluxLightImage, ivec3(pixel, FLUX_WEIGHT)).a > 0.5;
+        }
+        if (((view.flags & FLUX_MIRRORS) == 0u || replaceGlassMirror) && fresnel > 0.01) {
+            // Flux traces one mirror ray per pixel. If refracted glass claimed it first, give that slot to the water behind it.
+            vec3 mirrored = reflect(direction, normal);
+            float out_ = dot(mirrored, s.face);
+            if (out_ < 0.02) { mirrored = normalize(mirrored + s.face * (0.04 - 2.0 * min(out_, 0.0))); }
+            vec3 from = s.position + s.face * 0.002;
+            fluxMoveReflection(origin, direction, normal, s.position, from, mirrored);
+            view.flags |= FLUX_MIRRORS;
+            imageStore(fluxStateImage, ivec3(pixel, FLUX_MIRROR), uvec4(floatBitsToUint(from), fluxPackNormal(mirrored)));
+            float glassMirrorMarker = radianteIsGlass(s.flags) && glassRefraction ? 1.0 : 0.0;
+            imageStore(fluxLightImage, ivec3(pixel, FLUX_WEIGHT), vec4(view.through * fresnel, glassMirrorMarker));
+        }
+        view.through *= 1.0 - fresnel;
+    }
+    shown += view.through * layer;
+    // Half of the glass's colour at each of the two faces of a block, and both at once: only what is held
+    // shows the view its far side.
+    if (glass) {
+        // A Bedrock pack paints its glass to be looked through face by face, by its colour as light: pale, and as deep as it is
+        // meant after the two of a block. Taken once, as vanilla's, its ice came out washed out.
+        vec3 tint = clamp(viewGlassTint(g_fluxAuthored ? s.tint : s.stored, s.alpha), vec3(0.0), vec3(1.0));
+        if (radianteIsHeld(s.flags)) {
+            view.through *= g_fluxAuthored ? tint : sqrt(tint);
+        } else {
+            view.through *= g_fluxAuthored ? tint * tint : tint;
+        }
+    }
+    if (water) {
+        if (!inWater && !straight) { direction = refract(direction, normal, eta); }
+        view.flags = (view.flags ^ FLUX_IN_WATER) | FLUX_PAST_WATER;
+    }
+    if (glass && radianteIsGlass(s.flags) && glassRefraction) {
+        vec3 bent = refract(direction, normal, eta);
+        // Total internal reflection: keep the ray inside the glass rather than losing it.
+        direction = dot(bent, bent) > 1e-6 ? bent : reflect(direction, normal);
+    }
+    // A portal bends the view, but for Bedrock's way with clear things (Bedrock Fresnel).
+    if (sheet && VPT_FRESNEL_MODEL == 0) { direction = refract(direction, s.face, 1.0 / 1.5); }
+    // From a face of what the hand holds it is looked for in the hand first (trace.comp).
+    view.flags |= FLUX_RAY_WAITS;
+
+    imageStore(fluxLightImage, ivec3(pixel, FLUX_SHOWN), vec4(shown, 0.0));
+    imageStore(fluxStateImage, ivec3(pixel, FLUX_RAY),
+               uvec4(floatBitsToUint(s.position + direction * 0.0004), fluxPackNormal(direction)));
+    fluxStoreView(pixel, view);
+}
